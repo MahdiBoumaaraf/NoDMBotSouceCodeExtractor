@@ -1,45 +1,110 @@
-name: Extract NoDMBot Source From Docker Image
+name: NoDMBot Extract, Edit and Push
 
 on:
   workflow_dispatch:
     inputs:
       image:
-        description: "Docker image to extract"
+        description: Source image
         required: true
-        default: "mahdibmrf/nodmbot:x.x"
+        default: mahdibmrf/nodmbot:x.x
+        type: string
+      mode:
+        description: Operation
+        type: choice
+        options: [extract, build, push]
+        default: extract
+      edit:
+        description: Main.py edit method
+        type: choice
+        options: [replace, MAIN_PY secret]
+        default: replace
+      find:
+        description: Exact text to replace once
+        type: string
+      replacement:
+        description: New text
+        type: string
+      tag:
+        description: Output tag (blank generates a unique tag)
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
-  extract-source:
+  nodmbot:
     runs-on: ubuntu-latest
-
+    env:
+      IMAGE: ${{ inputs.image }}
+      MODE: ${{ inputs.mode }}
+      TAG: ${{ inputs.tag || format('edited-{0}-{1}', github.run_id, github.run_attempt) }}
     steps:
-      - name: Login to Docker Hub
-        uses: docker/login-action@v4
+      - name: Validate image and tag
+        run: |
+          [[ "$IMAGE" =~ ^(docker.io/)?mahdibmrf/nodmbot:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+          if [[ "$MODE" != extract ]]; then
+            [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+            [[ "$TAG" != "${IMAGE##*:}" && "$TAG" != x.x ]]
+            echo "TARGET=mahdibmrf/nodmbot:$TAG" >> "$GITHUB_ENV"
+          fi
+
+      - uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Pull Docker image
-        run: docker pull "${{ github.event.inputs.image }}"
-
-      - name: Create temporary container
-        run: docker create --name nodmbot_extract "${{ github.event.inputs.image }}"
-
-      - name: Extract source files
+      - name: Extract files
         run: |
-          mkdir -p source-view
-          docker cp nodmbot_extract:/app/main.py source-view/main.py
-          docker cp nodmbot_extract:/app/requirements.txt source-view/requirements.txt
-          docker rm nodmbot_extract
+          docker pull "$IMAGE"
+          cid=$(docker create "$IMAGE")
+          trap 'docker rm "$cid"' EXIT
+          mkdir source-view
+          docker cp "$cid:/app/main.py" source-view/main.py
+          docker cp "$cid:/app/requirements.txt" source-view/requirements.txt
+          test -f source-view/main.py && test ! -L source-view/main.py || exit 1
+          test -f source-view/requirements.txt && test ! -L source-view/requirements.txt || exit 1
 
-      - name: Show extracted files
-        run: |
-          echo "Extracted files:"
-          ls -la source-view
-
-      - name: Upload source artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'extract'
         with:
           name: NoDMBot-source-view
           path: source-view/
           retention-days: 7
+
+      - name: Edit main.py
+        if: inputs.mode != 'extract'
+        shell: python
+        env:
+          EDIT: ${{ inputs.edit }}
+          FIND: ${{ inputs.find }}
+          REPLACEMENT: ${{ inputs.replacement }}
+          MAIN_PY: ${{ secrets.MAIN_PY }}
+        run: |
+          import os
+          from pathlib import Path
+
+          original = Path("source-view/main.py").read_text(encoding="utf-8")
+          if os.environ["EDIT"] == "replace":
+              needle = os.environ["FIND"]
+              if not needle or original.count(needle) != 1:
+                  raise SystemExit("Expected exactly one match")
+              updated = original.replace(needle, os.environ["REPLACEMENT"], 1)
+          else:
+              updated = os.environ["MAIN_PY"]
+          if not updated.strip() or updated == original:
+              raise SystemExit("Empty or unchanged main.py")
+          Path("build").mkdir()
+          Path("build/main.py").write_text(updated, encoding="utf-8")
+
+      - name: Build and validate
+        if: inputs.mode != 'extract'
+        run: |
+          docker build -t "$TARGET" -f - build <<EOF
+          FROM $IMAGE
+          COPY --chmod=755 main.py /app/main.py
+          EOF
+          docker run --rm --network none --entrypoint python3 "$TARGET" -I -S -c 'p="/app/main.py"; compile(open(p,"rb").read(),p,"exec")'
+
+      - name: Push image
+        if: inputs.mode == 'push'
+        run: docker push "$TARGET"
